@@ -18,11 +18,6 @@
  *   /loop end             stop the current loop
  *   /loop [status]        show the current loop status
  *
- * While a loop is in progress a status line is shown in the footer (the same
- * place as other system state, e.g. "Thinking blocks: visible"):
- *   ● Loop in progress · iter 4 · ~4.2 it/min · 23s into iter
- * Nothing is shown when no loop is active.
- *
  * Implementation notes:
  *  - Session replacement (`ctx.newSession()`) may only be requested from
  *    command contexts — pi forbids it from lifecycle handlers because it can
@@ -57,13 +52,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const QUIT_TOOL_NAME = "quit";
-const STATUS_KEY = "loop";
 /** Stop the loop after this many consecutive iterations ending in an error. */
 const MAX_CONSECUTIVE_ERRORS = 3;
-/** Number of most recent iteration durations used for the speed estimate. */
-const SPEED_WINDOW = 5;
-/** Live-refresh interval for the "Ns into iter" part of the status. */
-const STATUS_REFRESH_MS = 1000;
+/** Abort current iteration when its cumulative /session token total reaches this. */
+const SESSION_TOKEN_LIMIT = 70_000_000;
 
 /**
  * The fresh command-capable context that pi passes to the `withSession`
@@ -89,10 +81,6 @@ interface LoopState {
 	prompt: string;
 	/** Current (1-based) iteration number. */
 	iteration: number;
-	/** When the current iteration's run started, or null while between runs. */
-	iterStartedAt: number | null;
-	/** Durations (ms) of the most recent completed iterations. */
-	durations: number[];
 	consecutiveErrors: number;
 	/** Set when quit was called during the current run. */
 	endRequested: boolean;
@@ -124,8 +112,6 @@ interface LoopState {
 	swapScheduled: boolean;
 	/** Bumped when the loop starts or stops so stale scheduled swaps skip. */
 	generation: number;
-	/** Latest session context that is safe to use (re-captured on session_start). */
-	lastCtx: ExtensionContext | undefined;
 	/**
 	 * Latest command-capable context; used to request the next fresh session.
 	 * Re-captured on every session replacement (in withSession) — the old
@@ -137,11 +123,11 @@ interface LoopState {
 	lastRunStopReason: string | undefined;
 	/** Resolved when the loop ends (used to hold one-shot modes alive). */
 	loopEndWaiters: Set<() => void>;
-	/** Status-refresh timer (Node timer ids are process-wide). */
-	timer: ReturnType<typeof setInterval> | undefined;
+	/** Prevents duplicate aborts/notifications after the limit is reached. */
+	tokenLimitTriggered: boolean;
 }
 
-const SHARED_STATE_VERSION = 1;
+const SHARED_STATE_VERSION = 2;
 const SHARED_STATE_KEY = Symbol.for("pi-loop.shared-state");
 
 function isLoopState(value: unknown): value is LoopState {
@@ -169,8 +155,6 @@ function getSharedState(): LoopState {
 		active: false,
 		prompt: "",
 		iteration: 0,
-		iterStartedAt: null,
-		durations: [],
 		consecutiveErrors: 0,
 		endRequested: false,
 		endReason: undefined,
@@ -179,11 +163,10 @@ function getSharedState(): LoopState {
 		replacing: false,
 		swapScheduled: false,
 		generation: 0,
-		lastCtx: undefined,
 		commandCtx: undefined,
 		lastRunStopReason: undefined,
 		loopEndWaiters: new Set(),
-		timer: undefined,
+		tokenLimitTriggered: false,
 	};
 	holder[SHARED_STATE_KEY] = fresh;
 	return fresh;
@@ -192,56 +175,53 @@ function getSharedState(): LoopState {
 export default function loopExtension(pi: ExtensionAPI) {
 	const state = getSharedState();
 
-	// ---------------------------------------------------------------- status
+	// ------------------------------------------------------------ token limit
 
-	function speedLabel(): string | undefined {
-		if (state.durations.length === 1) return "estimating speed…";
-		if (state.durations.length < 2) return undefined;
-		const avg =
-			state.durations.reduce((sum, d) => sum + d, 0) / state.durations.length;
-		const perMinute = 60000 / avg;
-		const label = perMinute >= 10 ? Math.round(perMinute).toString() : perMinute.toFixed(1);
-		return `~${label} it/min`;
-	}
+	/** Match Pi's cumulative /session accounting across all session entries. */
+	function getSessionTotalTokens(ctx: ExtensionContext): number {
+		let total = 0;
+		const addUsage = (usage: {
+			input: number;
+			output: number;
+			cacheRead: number;
+			cacheWrite: number;
+		} | undefined) => {
+			if (usage) total += usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		};
 
-	function renderStatus(ctx: ExtensionContext): string {
-		const { theme } = ctx.ui;
-		const parts: string[] = [
-			theme.fg("accent", "● Loop in progress"),
-			theme.fg("dim", `iter ${state.iteration}`),
-		];
-		const speed = speedLabel();
-		if (speed) parts.push(theme.fg("dim", speed));
-		if (state.iterStartedAt !== null) {
-			const seconds = Math.max(0, Math.round((Date.now() - state.iterStartedAt) / 1000));
-			parts.push(theme.fg("dim", `${seconds}s into iter`));
+		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry.type === "usage") {
+				addUsage(entry.usage);
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				addUsage(entry.message.usage);
+			} else if (entry.type === "message" && entry.message.role === "toolResult") {
+				addUsage(entry.message.usage);
+			} else if (entry.type === "compaction" || entry.type === "branch_summary") {
+				addUsage(entry.usage);
+			}
 		}
-		if (state.consecutiveErrors > 0) {
-			parts.push(
-				theme.fg("warning", `⚠ ${state.consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS} consecutive errors`),
-			);
+		return total;
+	}
+
+	function checkTokenLimit(ctx: ExtensionContext): void {
+		if (
+			!state.active ||
+			!state.runPosted ||
+			!state.runCounts ||
+			state.tokenLimitTriggered
+		) {
+			return;
 		}
-		return parts.join(" ");
-	}
 
-	function updateStatus(): void {
-		const ctx = state.lastCtx;
-		if (!ctx) return;
-		ctx.ui.setStatus(STATUS_KEY, state.active ? renderStatus(ctx) : undefined);
-	}
+		const total = getSessionTotalTokens(ctx);
+		if (total < SESSION_TOKEN_LIMIT) return;
 
-	function stopTimer(): void {
-		if (state.timer !== undefined) {
-			clearInterval(state.timer);
-			state.timer = undefined;
-		}
-	}
-
-	function startTimer(): void {
-		stopTimer();
-		state.timer = setInterval(() => updateStatus(), STATUS_REFRESH_MS);
-		// Don't keep the process alive just for the status refresh.
-		(state.timer as { unref?: () => void }).unref?.();
+		state.tokenLimitTriggered = true;
+		ctx.ui.notify(
+			`Session token limit reached (${total.toLocaleString()} / ${SESSION_TOKEN_LIMIT.toLocaleString()}). Aborting this run; the work will continue in a fresh session.`,
+			"warning",
+		);
+		ctx.abort();
 	}
 
 	// --------------------------------------------------------------- controls
@@ -287,28 +267,23 @@ export default function loopExtension(pi: ExtensionAPI) {
 		state.active = false;
 		state.endRequested = false;
 		state.endReason = undefined;
-		state.iterStartedAt = null;
+		state.tokenLimitTriggered = false;
 		state.runPosted = false;
 		state.runCounts = true;
 		state.swapScheduled = false;
 		// Invalidate any swap scheduled before this stop (a quick end/start
 		// must not let the old swap run with a stale command context).
 		state.generation++;
-		stopTimer();
 		deactivateTool();
-		if (state.lastCtx) {
-			state.lastCtx.ui.setStatus(STATUS_KEY, undefined);
-			state.lastCtx.ui.notify(reason, type);
-		}
+		if (state.commandCtx) state.commandCtx.ui.notify(reason, type);
 		resolveLoopEndWaiters();
 	}
 
 	function startLoop(prompt: string): void {
+		state.tokenLimitTriggered = false;
 		state.active = true;
 		state.prompt = prompt;
 		state.iteration = 1;
-		state.iterStartedAt = null;
-		state.durations = [];
 		state.consecutiveErrors = 0;
 		state.endRequested = false;
 		state.endReason = undefined;
@@ -319,8 +294,6 @@ export default function loopExtension(pi: ExtensionAPI) {
 		state.generation++;
 		state.lastRunStopReason = undefined;
 		activateTool();
-		startTimer();
-		updateStatus();
 	}
 
 	/**
@@ -380,17 +353,15 @@ export default function loopExtension(pi: ExtensionAPI) {
 	 */
 	async function postPromptIntoSession(newCtx: FreshSessionContext): Promise<void> {
 		state.commandCtx = newCtx;
-		state.lastCtx = newCtx;
-		if (!state.active) {
-			// The loop was ended while this session was being created: leave
-			// the fresh session idle instead of posting into it.
-			stopTimer();
-			newCtx.ui.setStatus(STATUS_KEY, undefined);
-			return;
-		}
+
+		// The loop was ended while this session was being created: leave
+		// the fresh session idle instead of posting into it.
+		if (!state.active) return;
+		
+		state.tokenLimitTriggered = false;
 		state.runPosted = true;
 		state.runCounts = true;
-		await newCtx.sendUserMessage(state.prompt, { deliverAs: "followUp" });
+		await newCtx.sendUserMessage(state.prompt, { deliverAs: "followUp", expandPromptTemplates: true });
 	}
 
 	// ---------------------------------------------------------------- commands
@@ -399,7 +370,6 @@ export default function loopExtension(pi: ExtensionAPI) {
 		description:
 			"Loop a prompt in fresh sessions until the user ends the loop or the agent calls quit: /loop start <prompt> · /loop end · /loop [status]",
 		async handler(args, ctx) {
-			state.lastCtx = ctx;
 			const trimmed = args.trim();
 			const sub = trimmed.split(/\s+/)[0] ?? "";
 
@@ -415,8 +385,6 @@ export default function loopExtension(pi: ExtensionAPI) {
 					// the old prompt and does not count for the new loop.
 					state.prompt = prompt;
 					state.iteration = 1;
-					state.iterStartedAt = null;
-					state.durations = [];
 					state.consecutiveErrors = 0;
 					state.endRequested = false;
 					state.endReason = undefined;
@@ -428,7 +396,6 @@ export default function loopExtension(pi: ExtensionAPI) {
 						state.runCounts = false;
 					}
 					state.lastRunStopReason = undefined;
-					updateStatus();
 					ctx.ui.notify("Loop restarted with new prompt", "info");
 					return;
 				}
@@ -467,7 +434,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 						"info",
 					);
 				} else {
-					ctx.ui.notify(renderStatus(ctx), "info");
+					ctx.ui.notify(`Loop in progress · iter ${state.iteration}`, "info");
 				}
 				return;
 			}
@@ -502,8 +469,7 @@ export default function loopExtension(pi: ExtensionAPI) {
 			// tool on session (re)start, so the session_start handler below
 			// hides it again until a loop is actually in progress.
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				state.lastCtx = ctx;
-				const loopWasActive = state.active;
+					const loopWasActive = state.active;
 				state.endRequested = true;
 				state.endReason = params.reason;
 
@@ -526,16 +492,10 @@ export default function loopExtension(pi: ExtensionAPI) {
 
 	// ------------------------------------------------------------------ events
 
-	pi.on("session_start", (_event, ctx) => {
-		state.lastCtx = ctx;
-		if (state.active) {
-			// The loop's own replacement: restore the footer — pi cleared the
-			// extension status state while the outgoing session was torn down.
-			startTimer();
-			updateStatus();
-		} else {
+	pi.on("session_start", () => {
+		if (!state.active) {
 			// pi auto-activates every extension tool when the session (re)starts;
-			// hide the loop tool again until a loop is actually in progress.
+			// hide the loop tool again until the loop is actually in progress.
 			deactivateTool();
 		}
 	});
@@ -554,11 +514,13 @@ export default function loopExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("agent_start", (_event, ctx) => {
-		state.lastCtx = ctx;
-		if (state.active && state.runPosted && state.iterStartedAt === null) {
-			state.iterStartedAt = Date.now();
-			updateStatus();
+
+	// Check after every complete assistant turn (response + any tool calls).
+	// At this point usage has been written to the session, and aborting here
+	// prevents the agent from continuing into another turn.
+	pi.on("turn_end", (_event, ctx) => {
+		if (state.active && state.runPosted && state.runCounts) {
+			checkTokenLimit(ctx);
 		}
 	});
 
@@ -575,7 +537,6 @@ export default function loopExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
-		state.lastCtx = ctx;
 		if (!state.active) return;
 
 		if (state.endRequested) {
@@ -612,16 +573,10 @@ export default function loopExtension(pi: ExtensionAPI) {
 					);
 				} else {
 					state.consecutiveErrors = 0;
-					if (state.iterStartedAt !== null) {
-						state.durations.push(Date.now() - state.iterStartedAt);
-						if (state.durations.length > SPEED_WINDOW) state.durations.shift();
-					}
 				}
 				state.iteration++;
 			}
 			state.lastRunStopReason = undefined;
-			state.iterStartedAt = null;
-			updateStatus();
 			scheduleIterationStart();
 			return;
 		}
@@ -639,31 +594,22 @@ export default function loopExtension(pi: ExtensionAPI) {
 		scheduleIterationStart();
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", () => {
 		if (state.active && state.replacing) {
-			// The loop's own replacement: the loop continues in the fresh
-			// session. Stop the timer now because its context is about to
-			// become stale; session_start re-captures the context and
-			// restarts it. (pi clears the extension footer state itself
-			// during the teardown.)
-			stopTimer();
-			state.lastCtx = undefined;
+			// The loop's own replacement: the loop continues in the fresh session.
 			return;
 		}
+
 		// Any other shutdown (user session switch, fork, reload, process
 		// exit) ends the loop.
-		stopTimer();
 		state.active = false;
 		state.endRequested = false;
 		state.endReason = undefined;
-		state.iterStartedAt = null;
 		state.runPosted = false;
 		state.runCounts = true;
-		state.lastCtx = undefined;
+		state.tokenLimitTriggered = false;
 		deactivateTool();
 		resolveLoopEndWaiters();
-		if (ctx) {
-			ctx.ui.setStatus(STATUS_KEY, undefined);
-		}
 	});
+
 }
